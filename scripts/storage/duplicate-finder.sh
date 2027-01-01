@@ -67,7 +67,9 @@ declare -A SIZE_LIST=()
 declare -A SIZE_COUNT=()
 
 while IFS= read -r -d '' f; do
-  sz="$(get_size "$f" 2>/dev/null || continue)"
+  if ! sz="$(get_size "$f" 2>/dev/null)"; then
+    continue
+  fi
   [[ "$sz" =~ ^[0-9]+$ ]] || continue
   if (( sz < MIN_SIZE )); then continue; fi
   SIZE_COUNT["$sz"]=$(( ${SIZE_COUNT[$sz]:-0} + 1 ))
@@ -84,7 +86,9 @@ for sz in "${!SIZE_COUNT[@]}"; do
   if (( ${SIZE_COUNT[$sz]} < 2 )); then continue; fi
   while IFS= read -r f; do
     [[ -n "$f" ]] || continue
-    h="$("${HASH_CMD[@]}" -- "$f" 2>/dev/null | awk '{print $1}' || continue)"
+    if ! h="$("${HASH_CMD[@]}" -- "$f" 2>/dev/null | awk '{print $1}')"; then
+      continue
+    fi
     [[ -n "$h" ]] || continue
     key="${sz}:${h}"
     HASH_COUNT["$key"]=$(( ${HASH_COUNT[$key]:-0} + 1 ))

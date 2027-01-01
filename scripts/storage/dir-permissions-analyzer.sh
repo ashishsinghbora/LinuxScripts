@@ -50,7 +50,7 @@ while IFS= read -r -d '' d; do
   if stat -c "%a %U:%G" "$d" >/dev/null 2>&1; then
     meta="$(stat -c "%a %U:%G" "$d")"
   else
-    meta="$(ls -ld "$d" | awk '{print $1, $3":"$4}')"
+    meta="$(find "$d" -maxdepth 0 -printf '%m %u:%g\n' 2>/dev/null || printf 'unknown')"
   fi
   flag=""
   mode="${meta%% *}"
