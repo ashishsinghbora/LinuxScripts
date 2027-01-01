@@ -61,7 +61,7 @@ assert_fail "dns-test.sh exits non-zero without hostname" \
 assert_fail "find-large-files.sh fails on missing directory" \
   "$ROOT_DIR/scripts/storage/find-large-files.sh" -d "$TMP_DIR/does_not_exist"
 assert_ok "find-large-files.sh supports -n limit" \
-  bash -c "'$ROOT_DIR/scripts/storage/find-large-files.sh' -s 1c -d '$TMP_DIR' -n 1 | grep -q 'log'"
+  bash -c "out=\"\$('$ROOT_DIR/scripts/storage/find-large-files.sh' -s 1c -d '$TMP_DIR' -n 1 | tail -n +2)\"; [[ \"\$(printf '%s\n' \"\$out\" | wc -l)\" -eq 1 ]]"
 
 # Missing --help regressions
 assert_ok "disk-usage.sh --help prints Usage" \
