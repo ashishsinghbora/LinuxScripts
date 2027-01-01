@@ -41,8 +41,13 @@ done
 run_cmd() {
   if $DRY_RUN; then
     echo "[DRY RUN] sudo $*"
-  else
+  elif [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
+    "$@"
+  elif command -v sudo >/dev/null 2>&1; then
     sudo "$@"
+  else
+    echo "Error: Root privileges or 'sudo' are required to run: $*" >&2
+    exit 1
   fi
 }
 

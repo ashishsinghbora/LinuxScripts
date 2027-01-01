@@ -3,39 +3,38 @@ set -euo pipefail
 
 show_help() {
   cat <<'EOF'
-Usage: $(basename "$0") [options]
+Usage: inode-usage.sh [options]
 
 Options:
   -h, --help   Show this help message and exit
 
-Displays inode usage for all mounted filesystems and warns if any exceed 90% usage.
+Description:
+  Displays inode usage for all mounted filesystems and warns if any exceed 90% usage.
 EOF
   exit 0
 }
 
-# Parse arguments
 for arg in "$@"; do
   case "$arg" in
     -h|--help) show_help ;;
-    *) echo "Unknown option: $arg" >&2; exit 1 ;;
+    *) echo "Error: Unknown option: $arg" >&2; exit 1 ;;
   esac
 done
 
 if ! command -v df >/dev/null 2>&1; then
-  echo "df command not found. Cannot display inode usage."
+  echo "Error: df command not found. Cannot display inode usage." >&2
   exit 1
 fi
 
-# Show inode usage
-printf "\nInode usage (percentage used):\n"
-df -iP | tail -n +2 | awk '{printf "%s %s %s %s %s %s\n", $1, $2, $3, $4, $5, $6}'
+echo "Inode usage:"
+df -iP
 
-# Warn if any filesystem exceeds 90% inode usage
 threshold=90
-while read -r line; do
-  usage=$(echo "$line" | awk '{print $5}' | tr -d "%")
-  mount=$(echo "$line" | awk '{print $6}')
-  if [[ $usage -ge $threshold ]]; then
-    echo "Warning: $mount inode usage is ${usage}% (above ${threshold}%)"
+echo ""
+while IFS= read -r line; do
+  usage=$(awk '{print $5}' <<< "$line" | tr -d '%')
+  mount_pt=$(awk '{for (i=6;i<=NF;i++) printf (i==6?"%s":" %s"), $i}' <<< "$line")
+  if [[ "$usage" =~ ^[0-9]+$ ]] && (( usage >= threshold )); then
+    echo "Warning: $mount_pt inode usage is ${usage}% (at or above ${threshold}%)"
   fi
 done < <(df -iP | tail -n +2)

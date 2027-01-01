@@ -3,44 +3,61 @@ set -euo pipefail
 
 show_help() {
   cat <<'EOF'
-Usage: $(basename "$0") [options] [host]
+Usage: ping-test.sh [options] [host]
 
 Options:
   -h, --help   Show this help message and exit
   -c <count>   Number of ping packets to send (default: 4)
 
-Performs a simple ICMP ping test to the specified host (default 8.8.8.8).
-The script reports success/failure and average round‑trip time.
+Description:
+  Performs an ICMP ping test to the specified host (default: 8.8.8.8).
 EOF
   exit 0
 }
 
-# Default values
 count=4
 host="8.8.8.8"
+host_set=false
 
-# Parse arguments
 while (( "$#" )); do
   case "$1" in
-    -h|--help) show_help;;
-    -c)
+    -h|--help) show_help ;;
+    -c|--count)
+      if [[ -z "${2-}" || "${2-}" == -* ]]; then
+        echo "Error: Argument for $1 is missing." >&2
+        exit 1
+      fi
       count="$2"
-      shift 2
-      ;;
-    *)
-      host="$1"
       shift
       ;;
+    -*)
+      echo "Error: Unknown option: $1" >&2
+      exit 1
+      ;;
+    *)
+      if $host_set; then
+        echo "Error: Unexpected argument: $1" >&2
+        exit 1
+      fi
+      host="$1"
+      host_set=true
+      ;;
   esac
+  shift
 done
 
+if [[ ! "$count" =~ ^[1-9][0-9]*$ ]]; then
+  echo "Error: Count must be a positive integer." >&2
+  exit 1
+fi
+
 if ! command -v ping >/dev/null 2>&1; then
-  echo "ping command not found. Install iputils-ping or equivalent."
+  echo "Error: ping command not found. Install iputils-ping or equivalent." >&2
   exit 1
 fi
 
 echo "Pinging $host with $count packet(s)..."
-if ping -c "$count" "$host"; then
+if ping -c "$count" -- "$host"; then
   echo "Ping succeeded."
 else
   echo "Ping failed."

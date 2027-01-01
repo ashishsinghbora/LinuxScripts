@@ -1,8 +1,4 @@
 #!/usr/bin/env bash
-
 set -euo pipefail
-
-echo "Disk usage:"
-echo
-
-df -hT --exclude-type=tmpfs --exclude-type=devtmpfs
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+exec "$REPO_ROOT/scripts/storage/disk-usage.sh" "$@"

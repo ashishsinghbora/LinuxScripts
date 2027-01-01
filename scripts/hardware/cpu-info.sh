@@ -3,21 +3,22 @@ set -euo pipefail
 
 show_help() {
   cat <<'EOF'
-Usage: $(basename "$0") [options]
+Usage: cpu-info.sh [options]
 
 Options:
-  -h          Show this help message and exit
+  -h, --help   Show this help message and exit
 
-Displays CPU information using lscpu (if available) and /proc/cpuinfo.
-The script is read‑only and safe to run on any Linux system.
+Description:
+  Displays CPU information using lscpu (if available) and /proc/cpuinfo.
+  The script is read-only and safe to run on any Linux system.
 EOF
   exit 0
 }
 
-while getopts "h" opt; do
-  case "$opt" in
-    h) show_help ;;
-    *) show_help ;;
+for arg in "$@"; do
+  case "$arg" in
+    -h|--help) show_help ;;
+    *) echo "Error: Unknown option: $arg" >&2; exit 1 ;;
   esac
 done
 
@@ -28,7 +29,8 @@ else
   echo "lscpu not found."
 fi
 
-echo -e "\n=== /proc/cpuinfo (first 20 lines) ==="
+echo ""
+echo "=== /proc/cpuinfo (first 20 lines) ==="
 if [[ -r /proc/cpuinfo ]]; then
   head -n 20 /proc/cpuinfo
 else

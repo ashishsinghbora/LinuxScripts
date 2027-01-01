@@ -88,13 +88,24 @@ if $DRY_RUN; then
   exit 0
 fi
 
+run_privileged() {
+  if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
+    "$@"
+  elif command -v sudo >/dev/null 2>&1; then
+    sudo "$@"
+  else
+    echo "Error: Root privileges or 'sudo' are required to remove packages." >&2
+    exit 1
+  fi
+}
+
 if $AUTOYES; then
-  sudo "${REMOVE_CMD[@]}" "$PACKAGE"
+  run_privileged "${REMOVE_CMD[@]}" "$PACKAGE"
 else
   read -r -p "Proceed to remove '$PACKAGE' using $PM? [y/N] " resp
   case "$resp" in
     y|Y|yes|YES)
-      sudo "${REMOVE_CMD[@]}" "$PACKAGE"
+      run_privileged "${REMOVE_CMD[@]}" "$PACKAGE"
       ;;
     *)
       echo "Removal aborted."

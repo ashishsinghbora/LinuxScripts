@@ -3,26 +3,36 @@ set -euo pipefail
 
 show_help() {
   cat <<'EOF'
-Usage: $(basename "$0") [options]
+Usage: failed-services.sh [options]
 
 Options:
   -h, --help   Show this help message and exit
 
-Lists systemd services that are in a failed state.
+Description:
+  Lists services that are in a failed or crashed state.
+  Supports systemd (systemctl --failed) and OpenRC (rc-status --crashed).
 EOF
   exit 0
 }
 
-# Parse arguments
 for arg in "$@"; do
   case "$arg" in
     -h|--help) show_help ;;
-    *) echo "Unknown option: $arg" >&2; exit 1 ;;
+    *) echo "Error: Unknown option: $arg" >&2; exit 1 ;;
   esac
 done
 
-if command -v systemctl >/dev/null 2>&1; then
-  echo "Failed services:"; systemctl --failed --no-legend || true
+if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
+  echo "Failed systemd services:"
+  output="$(systemctl --failed --no-legend 2>/dev/null || true)"
+  if [[ -n "$output" ]]; then
+    printf '%s\n' "$output"
+  else
+    echo "  None (all systemd units healthy)."
+  fi
+elif command -v rc-status >/dev/null 2>&1; then
+  echo "Crashed OpenRC services:"
+  rc-status --crashed 2>/dev/null || echo "  None."
 else
-  echo "systemctl not available on this system."
+  echo "No supported init manager (systemd/OpenRC) is active on this system."
 fi
