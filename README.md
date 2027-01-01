@@ -116,9 +116,41 @@ Install a symlink into `~/.local/bin` (or specify `--prefix`):
 
 ---
 
-## Complete Utility Catalogue (96 Scripts)
+## Directory Structure
 
-> Note: Utilities added across feature branches #36–#46 are consolidated here once merged.
+```text
+LinuxScripts/
+├── bin/
+│   └── linux-toolbox                 # Full-screen pure-Bash TUI dashboard & CLI dispatcher
+├── lib/
+│   └── common.sh                     # Shared distro/init/pm/safety helpers
+├── install.sh                        # Reversible symlink installer/uninstaller
+├── scripts/
+│   ├── system/                       # 13 host, health, resource, service, journal, cron tools
+│   ├── storage/                      # 14 disk, IO, duplicate, inode, mount, permission tools
+│   ├── network/                      # 15 network, DNS, route, Wi-Fi, bandwidth, port tools
+│   ├── process/                      # 7 process monitor, tree, zombie, owner, kill tools
+│   ├── security/                     # 7 read-only permissions, SUID, firewall, audit tools
+│   ├── packages/                     # 6 cross-distro package tools (root-safe)
+│   ├── hardware/                     # 7 CPU, GPU, memory, USB, PCI, battery tools
+│   ├── ssh/                          # 4 SSH key, config, host, hardening audit tools
+│   ├── developer/                    # 12 git, docker, runtime, deps, port conflict tools
+│   └── maintenance/                  # 11 cleanup, backup, verify, extract, log tools
+├── tests/
+│   ├── test_all.sh                   # Static, ShellCheck, strict --help/-h & suite runner
+│   ├── functional_test.sh            # 53 isolated behavioral & security assertions
+│   ├── test_common_install.sh        # 15 lib/common.sh & install.sh checks
+│   ├── test_edge_cases.sh            # 16 edge-case & regression checks
+│   └── tui_pty_test.py               # 3 PTY-based full-screen TUI tests
+├── .github/workflows/shellcheck.yml  # CI: ShellCheck, PTY TUI, Ubuntu/Fedora/Arch/Alpine
+├── CONTRIBUTING.md
+├── SECURITY.md
+└── LICENSE
+```
+
+---
+
+## Complete Utility Catalogue (96 Scripts)
 
 ### System (`scripts/system/` — 13)
 | Script | Purpose | Mode |
@@ -313,12 +345,47 @@ python3 tests/tui_pty_test.py
 
 ---
 
+## Real-World Examples
+
+```bash
+# Quick server triage
+./bin/linux-toolbox system/resource-monitor -n 3 -i 2
+./bin/linux-toolbox system/boot-troubleshoot
+./bin/linux-toolbox security/listening-services-audit
+
+# Track down missing disk space
+./bin/linux-toolbox storage/deleted-open-files
+./bin/linux-toolbox storage/find-large-files -s 100M -d /var -n 15
+./bin/linux-toolbox maintenance/package-cache-analyzer
+
+# Safe backup + verification
+./bin/linux-toolbox maintenance/backup -d ~/projects -o ~/backups
+./bin/linux-toolbox maintenance/backup-verify ~/backups/projects_backup_*.tar.gz
+
+# Find duplicate downloads or dev port conflicts
+./bin/linux-toolbox storage/duplicate-finder -d ~/Downloads
+./bin/linux-toolbox developer/port-conflict-detector 3000 5173 5432 8080
+
+# Audit SSH daemon config without touching it
+./bin/linux-toolbox ssh/ssh-hardening-check
+```
+
+---
+
 ## Troubleshooting
 
 - **Box-drawing characters look garbled:** run `./bin/linux-toolbox --ascii` or ensure a UTF-8 locale (`LANG=en_US.UTF-8`).
 - **Colors look wrong or unwanted:** run `./bin/linux-toolbox --no-color` or set `NO_COLOR=1`.
 - **Permission denied on logs/SMART/firewall:** those utilities are read-only and print clear notices when root privileges are needed; run with `sudo` only when inspecting privileged resources.
 - **Terminal state after unexpected crash:** run `reset` or `stty sane` (the TUI traps `EXIT`, `INT`, and `TERM` to restore state automatically).
+
+---
+
+## Roadmap
+
+- Optional JSON output flag for core diagnostic scripts to simplify automation.
+- Live refresh interval toggle in the TUI dashboard.
+- Extended OpenRC and runit service tests in CI.
 
 ---
 

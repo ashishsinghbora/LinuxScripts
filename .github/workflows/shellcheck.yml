@@ -23,6 +23,10 @@ jobs:
         run: |
           bash tests/test_all.sh
 
+      - name: Run PTY TUI tests
+        run: |
+          python3 tests/tui_pty_test.py
+
   distro-matrix:
     name: Functional Test (${{ matrix.name }})
     runs-on: ubuntu-latest
