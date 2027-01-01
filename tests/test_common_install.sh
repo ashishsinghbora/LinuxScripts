@@ -21,7 +21,7 @@ check() {
 }
 
 echo "--- Testing lib/common.sh ---"
-# shellcheck source=../lib/common.sh
+# shellcheck disable=SC1091
 source "$ROOT_DIR/lib/common.sh"
 
 check "ls_has_cmd finds bash" ls_has_cmd bash

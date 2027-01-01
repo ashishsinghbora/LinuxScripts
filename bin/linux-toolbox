@@ -50,17 +50,15 @@ C_RESET=""
 C_BOLD=""
 C_DIM=""
 C_CYAN=""
-C_BLUE=""
 C_GREEN=""
 C_YELLOW=""
 C_RED=""
-C_MAGENTA=""
 C_WHITE=""
 C_BG_SEL=""
 C_BG_HDR=""
 
 B_TL="+" B_TR="+" B_BL="+" B_BR="+" B_H="-" B_V="|"
-B_ML="+" B_MR="+" B_TM="+" B_BM="+"
+B_ML="+" B_MR="+"
 G_BAR_FULL="#" G_BAR_EMPTY="-" G_ARROW=">" G_DOT="*" G_CHECK="OK" G_CROSS="NO"
 
 init_theme() {
@@ -69,26 +67,24 @@ init_theme() {
     C_BOLD=$'\033[1m'
     C_DIM=$'\033[2m'
     C_CYAN=$'\033[38;5;81m'
-    C_BLUE=$'\033[38;5;75m'
     C_GREEN=$'\033[38;5;114m'
     C_YELLOW=$'\033[38;5;221m'
     C_RED=$'\033[38;5;203m'
-    C_MAGENTA=$'\033[38;5;176m'
     C_WHITE=$'\033[38;5;255m'
     C_BG_SEL=$'\033[48;5;24m\033[38;5;255m\033[1m'
     C_BG_HDR=$'\033[48;5;236m'
   else
-    C_RESET="" C_BOLD="" C_DIM="" C_CYAN="" C_BLUE="" C_GREEN=""
-    C_YELLOW="" C_RED="" C_MAGENTA="" C_WHITE="" C_BG_SEL="" C_BG_HDR=""
+    C_RESET="" C_BOLD="" C_DIM="" C_CYAN="" C_GREEN=""
+    C_YELLOW="" C_RED="" C_WHITE="" C_BG_SEL="" C_BG_HDR=""
   fi
 
   if [[ "$USE_UNICODE" -eq 1 ]]; then
     B_TL="╭" B_TR="╮" B_BL="╰" B_BR="╯" B_H="─" B_V="│"
-    B_ML="├" B_MR="┤" B_TM="┬" B_BM="┴"
+    B_ML="├" B_MR="┤"
     G_BAR_FULL="█" G_BAR_EMPTY="░" G_ARROW="▸" G_DOT="●" G_CHECK="✓" G_CROSS="✗"
   else
     B_TL="+" B_TR="+" B_BL="+" B_BR="+" B_H="-" B_V="|"
-    B_ML="+" B_MR="+" B_TM="+" B_BM="+"
+    B_ML="+" B_MR="+"
     G_BAR_FULL="#" G_BAR_EMPTY="." G_ARROW=">" G_DOT="*" G_CHECK="OK" G_CROSS="NO"
   fi
 }
