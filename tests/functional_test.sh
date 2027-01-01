@@ -265,7 +265,7 @@ for cmd in sh bash cat echo grep sed head dirname basename tr cut test true fals
   [[ -n "$p" ]] && ln -s "$p" "$MOCK_CORE/$cmd"
 done
 
-# shellcheck disable=SC2317
+# shellcheck disable=SC2317,SC2329
 test_mock_pm() {
   local target_pm="$1"
   local expected_install="$2"
