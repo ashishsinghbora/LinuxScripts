@@ -117,6 +117,7 @@ TUI Keys:
   /                 Search utilities
   1-9, 0            Quick jump to category
   r                 Refresh dashboard metrics
+  a                 Toggle auto-refresh (5s) on dashboard
   s                 Settings & dependencies
   h or ?            Help screen
   q                 Quit
@@ -135,27 +136,31 @@ extract_description() {
   fi
 
   local desc=""
-  # Fast static extraction from Description: block in heredoc (never executes scripts!)
+  # Join wrapped lines of the first sentence in Description: (never executes scripts!)
   desc="$(awk '
     /^[[:space:]]*Description:[[:space:]]*$/ { in_desc=1; next }
-    in_desc && /^[[:space:]]*(EOF|Options:|Examples:|Usage:)/ { exit }
+    in_desc && /^[[:space:]]*(EOF|Options:|Examples:|Usage:|[-*][[:space:]]|$)/ { exit }
     in_desc && /^[[:space:]]*[^[:space:]]/ {
       sub(/^[[:space:]]+/, "")
-      print
-      exit
+      sub(/[[:space:]]+$/, "")
+      out = (out == "" ? $0 : out " " $0)
+      if ($0 ~ /\.[[:space:]]*$/) exit
     }
+    END { if (out != "") print out }
   ' "$script" 2>/dev/null || true)"
 
   if [[ -z "$desc" ]]; then
     desc="$(awk '
       /^Usage:/ { seen=1; next }
-      seen && /^[[:space:]]*$/ { next }
-      seen && /^[[:space:]]*(Options:|EOF|Examples:)/ { exit }
+      seen && /^[[:space:]]*$/ { if (out != "") exit; next }
+      seen && /^[[:space:]]*(Options:|EOF|Examples:|[-*][[:space:]])/ { exit }
       seen && /^[[:space:]]*[^[:space:]]/ {
         sub(/^[[:space:]]+/, "")
-        print
-        exit
+        sub(/[[:space:]]+$/, "")
+        out = (out == "" ? $0 : out " " $0)
+        if ($0 ~ /\.[[:space:]]*$/) exit
       }
+      END { if (out != "") print out }
     ' "$script" 2>/dev/null || true)"
   fi
 
@@ -165,6 +170,10 @@ extract_description() {
 
   if [[ -z "$desc" || "$desc" == "set -euo pipefail" ]]; then
     desc="$(basename "$script" .sh | tr '-' ' ')"
+  fi
+
+  if (( ${#desc} > 96 )); then
+    desc="${desc:0:93}..."
   fi
 
   SCRIPT_DESC["$script"]="$desc"
@@ -634,11 +643,17 @@ make_bar() {
     "$C_RESET" ""
 }
 
+AUTO_REFRESH=0
+AUTO_REFRESH_SEC=5
+
 draw_header() {
   local w="$1"
   local inner=$((w - 4))
   local left="LINUXSCRIPTS v$VERSION  |  $M_HOST ($M_OS)"
   local right="updated $M_UPDATED"
+  if [[ "$AUTO_REFRESH" -eq 1 ]]; then
+    right="[AUTO ${AUTO_REFRESH_SEC}s]  $right"
+  fi
   local gap=$((inner - ${#left} - ${#right}))
   if (( gap < 2 )); then
     left="$(trunc "$left" $((inner - ${#right} - 2)))"
@@ -874,7 +889,7 @@ render_dashboard() {
     box_bot $((h - 1)) 1 "$w"
   fi
 
-  draw_footer "$h" "$w" "Arrows/j/k: Move  Enter: Open  /: Search  1-9: Jump  r: Refresh  s: Deps  h: Help  q: Quit"
+  draw_footer "$h" "$w" "Arrows/j/k: Move  Enter: Open  /: Search  1-9: Jump  a: Auto  r: Refresh  s: Deps  h: Help  q: Quit"
 }
 
 run_script_tui() {
@@ -1118,15 +1133,16 @@ screen_help() {
     box_row 9  1 "$w" "  1 - 9, 0                  Quick jump to category" "$C_WHITE"
     box_row 10 1 "$w" "  /                         Search all utilities" "$C_WHITE"
     box_row 11 1 "$w" "  r                         Refresh system dashboard metrics" "$C_WHITE"
-    box_row 12 1 "$w" "  s                         Settings & dependency inspector" "$C_WHITE"
-    box_row 13 1 "$w" "  q                         Quit Linux Toolbox" "$C_WHITE"
-    box_mid 14 1 "$w"
-    box_row 15 1 "$w" "CLI Examples" "$C_CYAN$C_BOLD"
-    box_row 16 1 "$w" "  linux-toolbox list" "$C_DIM"
-    box_row 17 1 "$w" "  linux-toolbox search ssh" "$C_DIM"
-    box_row 18 1 "$w" "  linux-toolbox system/system-info" "$C_DIM"
-    box_row 19 1 "$w" "  linux-toolbox deps" "$C_DIM"
-    local r=20
+    box_row 12 1 "$w" "  a                         Toggle 5s auto-refresh on dashboard" "$C_WHITE"
+    box_row 13 1 "$w" "  s                         Settings & dependency inspector" "$C_WHITE"
+    box_row 14 1 "$w" "  q                         Quit Linux Toolbox" "$C_WHITE"
+    box_mid 15 1 "$w"
+    box_row 16 1 "$w" "CLI Examples" "$C_CYAN$C_BOLD"
+    box_row 17 1 "$w" "  linux-toolbox list" "$C_DIM"
+    box_row 18 1 "$w" "  linux-toolbox search ssh" "$C_DIM"
+    box_row 19 1 "$w" "  linux-toolbox system/system-info" "$C_DIM"
+    box_row 20 1 "$w" "  linux-toolbox deps" "$C_DIM"
+    local r=21
     while (( r < h - 1 )); do
       box_row "$r" 1 "$w" ""
       r=$((r + 1))
@@ -1201,7 +1217,7 @@ run_tui() {
   refresh_metrics
   tui_enter
 
-  local sel=0 dirty=1
+  local sel=0 dirty=1 last_refresh="$SECONDS"
   local count="${#CATEGORIES[@]}"
   if (( count == 0 )); then
     tui_cleanup
@@ -1217,7 +1233,13 @@ run_tui() {
     fi
     read_key
     case "$KEY" in
-      IDLE)    ;;
+      IDLE)
+        if [[ "$AUTO_REFRESH" -eq 1 ]] && (( SECONDS - last_refresh >= AUTO_REFRESH_SEC )); then
+          refresh_metrics
+          last_refresh="$SECONDS"
+          dirty=1
+        fi
+        ;;
       RESIZE)  dirty=1 ;;
       UP|k)    (( sel > 0 )) && sel=$((sel - 1)) || sel=$((count - 1)); dirty=1 ;;
       DOWN|j)  (( sel < count - 1 )) && sel=$((sel + 1)) || sel=0; dirty=1 ;;
@@ -1226,7 +1248,12 @@ run_tui() {
         dirty=1
         ;;
       /)       screen_search; dirty=1 ;;
-      r)       refresh_metrics; dirty=1 ;;
+      a)
+        AUTO_REFRESH=$((1 - AUTO_REFRESH))
+        last_refresh="$SECONDS"
+        dirty=1
+        ;;
+      r)       refresh_metrics; last_refresh="$SECONDS"; dirty=1 ;;
       h|'?')   screen_help; dirty=1 ;;
       s)       screen_settings; dirty=1 ;;
       q|ESC)   exit 0 ;;

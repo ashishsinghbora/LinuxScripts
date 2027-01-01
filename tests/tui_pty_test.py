@@ -66,6 +66,12 @@ def test_dashboard_nav_search_help_settings_resize_quit():
         assert "System Status" in out, "Dashboard system panel missing"
         assert "Categories" in out, "Dashboard categories panel missing"
 
+        # Toggle auto-refresh badge on dashboard
+        os.write(master, b"a")
+        out = wait_for_text(master, "[AUTO 5s]")
+        assert "[AUTO 5s]" in out, "Auto-refresh indicator did not toggle on"
+        os.write(master, b"a")
+
         # Navigate down with arrow key and open category
         os.write(master, b"\x1b[B\r")
         out = wait_for_text(master, "Category:")
