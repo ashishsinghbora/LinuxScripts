@@ -6,28 +6,31 @@ Thank you for your interest in improving LinuxScripts!
 
 1. **Standards:**
    - Every script must start with `#!/usr/bin/env bash` and `set -euo pipefail`.
-   - Implement a `--help` / `-h` flag describing usage, options, and dependencies.
-   - Quote all variables properly and handle filenames containing spaces safely.
-   - Minimize external dependencies; prefer core POSIX / standard Linux utilities.
-   - Gracefully detect dependencies using `command -v`.
+   - Implement both `-h` and `--help` with a line starting with `Usage:` (and avoid literal `$(basename "$0")` inside single-quoted heredocs).
+   - Quote all variables properly and handle filenames containing spaces and Unicode safely.
+   - Use Bash arrays instead of word-split strings or `eval`.
+   - Minimize external dependencies; prefer core POSIX / standard Linux utilities with graceful fallbacks.
+   - Handle non-systemd hosts (OpenRC, minimal, containers) and root execution without assuming `sudo` is installed.
 
 2. **Safety First:**
    - Default to read-only or dry-run modes where practical.
-   - Destructive operations (process termination, package removal, cache clearing) must require explicit user confirmation or flags.
+   - Destructive operations (process termination, package removal, cache clearing, symlink/file removal) must require explicit flags and user confirmation.
    - Never run unvalidated `rm -rf` commands.
-   - SSH audits and checks must remain strictly read-only.
+   - Security and SSH audits must remain strictly read-only.
 
 3. **Testing:**
    - Verify syntax: `bash -n <script>`
    - Verify ShellCheck: `shellcheck <script>`
-   - Ensure the script has executable permissions (`chmod +x <script>`).
-   - Run the automated test suite before opening a pull request:
+   - Ensure executable permissions (`chmod +x <script>`).
+   - Run the test suites before opening a pull request:
      ```bash
      bash tests/test_all.sh
+     python3 tests/tui_pty_test.py
      ```
 
 ## Submitting Pull Requests
 
+- Branch from `main` (do not push directly to `main`).
 - Keep commits focused, descriptive, and atomic.
-- Include an explanation of the change and the testing performed.
-- Ensure all tests pass with 0 errors.
+- Include a concise summary of changes and testing performed.
+- Ensure CI checks pass across Ubuntu, Fedora, Arch, and Alpine.
