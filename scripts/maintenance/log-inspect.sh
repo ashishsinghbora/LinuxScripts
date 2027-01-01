@@ -3,69 +3,89 @@ set -euo pipefail
 
 show_help() {
   cat <<'EOF'
-Usage: $(basename "$0") [options] -f <logfile>
+Usage: log-inspect.sh [options] -f <logfile>
 
 Options:
   -f <logfile>   Path to the log file to inspect (required)
   -n <lines>     Number of tail lines to display (default: 20)
-  -e <pattern>   Grep pattern to filter the log output (optional)
+  -e <pattern>   Case-insensitive grep pattern to filter output (optional)
   -h, --help     Show this help message and exit
 
-The script safely displays the last N lines of a log file, optionally filtering
-by a grep pattern. It validates the file size to avoid overwhelming the terminal.
+Description:
+  Safely displays the last N lines of a log file, optionally filtering
+  by a pattern. Warns when the log file exceeds 100 MB.
 EOF
   exit 0
 }
 
-# Default values
 lines=20
 pattern=""
 logfile=""
 
-# Parse arguments
 while (( "$#" )); do
   case "$1" in
-    -f)
+    -f|--file)
+      if [[ -z "${2-}" || "${2-}" == -* ]]; then
+        echo "Error: Argument for $1 is missing." >&2
+        exit 1
+      fi
       logfile="$2"
-      shift 2
+      shift
       ;;
-    -n)
+    -n|--lines)
+      if [[ -z "${2-}" || "${2-}" == -* ]]; then
+        echo "Error: Argument for $1 is missing." >&2
+        exit 1
+      fi
       lines="$2"
-      shift 2
+      shift
       ;;
-    -e)
+    -e|--pattern)
+      if [[ $# -lt 2 ]]; then
+        echo "Error: Argument for $1 is missing." >&2
+        exit 1
+      fi
       pattern="$2"
-      shift 2
+      shift
       ;;
-    -h|--help)
-      show_help
-      ;;
+    -h|--help) show_help ;;
     *)
-      echo "Unknown option: $1"
-      show_help
+      echo "Error: Unknown option: $1" >&2
+      exit 1
       ;;
   esac
+  shift
 done
 
 if [[ -z "$logfile" ]]; then
-  echo "Error: log file must be specified with -f"
-  show_help
-fi
-
-if [[ ! -f "$logfile" ]]; then
-  echo "Error: file '$logfile' does not exist or is not a regular file"
+  echo "Error: Log file (-f) is required." >&2
+  echo "Run 'log-inspect.sh --help' for usage." >&2
   exit 1
 fi
 
-# Prevent reading extremely large files (e.g., >100M) without warning
+if [[ ! "$lines" =~ ^[1-9][0-9]*$ ]]; then
+  echo "Error: Line count (-n) must be a positive integer." >&2
+  exit 1
+fi
+
+if [[ ! -f "$logfile" || ! -r "$logfile" ]]; then
+  echo "Error: Log file '$logfile' does not exist or is not readable." >&2
+  exit 1
+fi
+
 max_size=$((100 * 1024 * 1024))
-file_size=$(stat -c%s "$logfile")
-if (( file_size > max_size )); then
+if stat -c%s "$logfile" >/dev/null 2>&1; then
+  file_size=$(stat -c%s "$logfile")
+else
+  file_size=$(wc -c < "$logfile" | tr -d '[:space:]')
+fi
+
+if [[ "$file_size" =~ ^[0-9]+$ ]] && (( file_size > max_size )); then
   echo "Warning: log file is larger than 100M (${file_size} bytes). Displaying only the last $lines lines."
 fi
 
 if [[ -n "$pattern" ]]; then
-  tail -n "$lines" "$logfile" | grep --color=auto -i "$pattern" || true
+  tail -n "$lines" -- "$logfile" | grep -i -- "$pattern" || true
 else
-  tail -n "$lines" "$logfile"
+  tail -n "$lines" -- "$logfile"
 fi
