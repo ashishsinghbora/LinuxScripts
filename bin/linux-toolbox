@@ -1,6 +1,97 @@
 #!/usr/bin/env bash
-# linux-toolbox – CLI dispatcher and interactive menu for LinuxScripts toolkit.
+# linux-toolbox - Full-screen TUI dashboard and CLI dispatcher for LinuxScripts.
 set -euo pipefail
+
+VERSION="2.0.0"
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd -P)"
+SCRIPTS_DIR="$REPO_ROOT/scripts"
+
+# Display configuration
+USE_COLOR=1
+USE_UNICODE=1
+if [[ -n "${NO_COLOR:-}" || "${TERM:-dumb}" == "dumb" ]]; then
+  USE_COLOR=0
+fi
+case "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" in
+  *[Uu][Tt][Ff]-8*|*[Uu][Tt][Ff]8*) USE_UNICODE=1 ;;
+  *) USE_UNICODE=0 ;;
+esac
+
+# Terminal state tracking
+TUI_ACTIVE=0
+ORIG_STTY=""
+TERM_ROWS=24
+TERM_COLS=80
+RESIZED=0
+
+# Cached discovery structures
+declare -a CATEGORIES=()
+declare -A CAT_SCRIPTS=()      # category -> newline-separated script paths
+declare -a ALL_SCRIPTS=()      # flat list of all script paths
+declare -A SCRIPT_DESC=()      # script path -> one-line description
+declare -A CAT_LABELS=(
+  [system]="System"
+  [storage]="Storage"
+  [network]="Network"
+  [process]="Processes"
+  [security]="Security"
+  [packages]="Packages"
+  [hardware]="Hardware"
+  [ssh]="SSH"
+  [developer]="Developer"
+  [maintenance]="Maintenance"
+)
+declare -a PREFERRED_ORDER=(system storage network process security packages hardware ssh developer maintenance)
+
+# Theme tokens (initialized by init_theme)
+C_RESET=""
+C_BOLD=""
+C_DIM=""
+C_CYAN=""
+C_BLUE=""
+C_GREEN=""
+C_YELLOW=""
+C_RED=""
+C_MAGENTA=""
+C_WHITE=""
+C_BG_SEL=""
+C_BG_HDR=""
+
+B_TL="+" B_TR="+" B_BL="+" B_BR="+" B_H="-" B_V="|"
+B_ML="+" B_MR="+" B_TM="+" B_BM="+"
+G_BAR_FULL="#" G_BAR_EMPTY="-" G_ARROW=">" G_DOT="*" G_CHECK="OK" G_CROSS="NO"
+
+init_theme() {
+  if [[ "$USE_COLOR" -eq 1 ]]; then
+    C_RESET=$'\033[0m'
+    C_BOLD=$'\033[1m'
+    C_DIM=$'\033[2m'
+    C_CYAN=$'\033[38;5;81m'
+    C_BLUE=$'\033[38;5;75m'
+    C_GREEN=$'\033[38;5;114m'
+    C_YELLOW=$'\033[38;5;221m'
+    C_RED=$'\033[38;5;203m'
+    C_MAGENTA=$'\033[38;5;176m'
+    C_WHITE=$'\033[38;5;255m'
+    C_BG_SEL=$'\033[48;5;24m\033[38;5;255m\033[1m'
+    C_BG_HDR=$'\033[48;5;236m'
+  else
+    C_RESET="" C_BOLD="" C_DIM="" C_CYAN="" C_BLUE="" C_GREEN=""
+    C_YELLOW="" C_RED="" C_MAGENTA="" C_WHITE="" C_BG_SEL="" C_BG_HDR=""
+  fi
+
+  if [[ "$USE_UNICODE" -eq 1 ]]; then
+    B_TL="╭" B_TR="╮" B_BL="╰" B_BR="╯" B_H="─" B_V="│"
+    B_ML="├" B_MR="┤" B_TM="┬" B_BM="┴"
+    G_BAR_FULL="█" G_BAR_EMPTY="░" G_ARROW="▸" G_DOT="●" G_CHECK="✓" G_CROSS="✗"
+  else
+    B_TL="+" B_TR="+" B_BL="+" B_BR="+" B_H="-" B_V="|"
+    B_ML="+" B_MR="+" B_TM="+" B_BM="+"
+    G_BAR_FULL="#" G_BAR_EMPTY="." G_ARROW=">" G_DOT="*" G_CHECK="OK" G_CROSS="NO"
+  fi
+}
 
 show_help() {
   cat <<'EOF'
@@ -8,80 +99,422 @@ Usage: linux-toolbox [options] [command] [args...]
 
 Commands:
   list                          List all available utility categories and scripts
+  search <query>                Search utilities by name, category, or description
+  deps                          Show system info and optional dependency status
   run <script_name> [args...]   Directly run a utility script (e.g. developer/command-exists bash)
   <script_name> [args...]       Shortcut to directly run a utility script
 
 Options:
   -h, --help                    Show this help message and exit
+  -v, --version                 Show version and exit
+  --ascii                       Use ASCII borders/glyphs instead of Unicode
+  --no-color                    Disable ANSI color output
 
 Description:
-  When launched without arguments, opens an interactive keyboard menu
-  to explore and run scripts from the LinuxScripts repository.
+  When launched without arguments in an interactive terminal, opens a
+  full-screen TUI dashboard to browse, search, and run LinuxScripts utilities.
+
+TUI Keys:
+  Up/Down or j/k    Navigate items
+  Enter or Right    Select / Run
+  Esc or Left or b  Go back
+  /                 Search utilities
+  1-9, 0            Quick jump to category
+  r                 Refresh dashboard metrics
+  s                 Settings & dependencies
+  h or ?            Help screen
+  q                 Quit
 EOF
   exit 0
 }
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
-REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd -P)"
-SCRIPTS_DIR="$REPO_ROOT/scripts"
+# ---------------------------------------------------------------------------
+# Shared Script Discovery & Execution Engine (used by both CLI and TUI)
+# ---------------------------------------------------------------------------
+extract_description() {
+  local script="$1"
+  if [[ -n "${SCRIPT_DESC[$script]:-}" ]]; then
+    printf '%s' "${SCRIPT_DESC[$script]}"
+    return 0
+  fi
 
-declare -A CATEGORY_MAP=(
-  [1]="system"
-  [2]="storage"
-  [3]="network"
-  [4]="process"
-  [5]="packages"
-  [6]="hardware"
-  [7]="ssh"
-  [8]="developer"
-  [9]="maintenance"
-)
+  local desc=""
+  # Fast static extraction from Description: block in heredoc (never executes scripts!)
+  desc="$(awk '
+    /^[[:space:]]*Description:[[:space:]]*$/ { in_desc=1; next }
+    in_desc && /^[[:space:]]*(EOF|Options:|Examples:|Usage:)/ { exit }
+    in_desc && /^[[:space:]]*[^[:space:]]/ {
+      sub(/^[[:space:]]+/, "")
+      print
+      exit
+    }
+  ' "$script" 2>/dev/null || true)"
 
-list_all_scripts() {
-  echo "=== Available LinuxScripts Utilities ==="
-  echo ""
-  for idx in $(echo "${!CATEGORY_MAP[@]}" | tr ' ' '\n' | sort -n); do
-    cat_name="${CATEGORY_MAP[$idx]}"
-    cat_dir="$SCRIPTS_DIR/$cat_name"
-    echo "[$cat_name]"
-    if [[ -d "$cat_dir" ]]; then
-      for s in "$cat_dir"/*.sh; do
-        if [[ -f "$s" ]]; then
-          s_name="$(basename "$s" .sh)"
-          echo "  - $cat_name/$s_name"
-        fi
-      done
+  if [[ -z "$desc" ]]; then
+    desc="$(awk '
+      /^Usage:/ { seen=1; next }
+      seen && /^[[:space:]]*$/ { next }
+      seen && /^[[:space:]]*(Options:|EOF|Examples:)/ { exit }
+      seen && /^[[:space:]]*[^[:space:]]/ {
+        sub(/^[[:space:]]+/, "")
+        print
+        exit
+      }
+    ' "$script" 2>/dev/null || true)"
+  fi
+
+  if [[ -z "$desc" ]]; then
+    desc="$(sed -n '2p' "$script" 2>/dev/null | sed 's/^[#[:space:]]*//' || true)"
+  fi
+
+  if [[ -z "$desc" || "$desc" == "set -euo pipefail" ]]; then
+    desc="$(basename "$script" .sh | tr '-' ' ')"
+  fi
+
+  SCRIPT_DESC["$script"]="$desc"
+  printf '%s' "$desc"
+}
+
+discover_scripts() {
+  CATEGORIES=()
+  ALL_SCRIPTS=()
+  CAT_SCRIPTS=()
+
+  if [[ ! -d "$SCRIPTS_DIR" ]]; then
+    return 0
+  fi
+
+  local -A seen_cat=()
+  local cat dir f list
+
+  for cat in "${PREFERRED_ORDER[@]}"; do
+    dir="$SCRIPTS_DIR/$cat"
+    if [[ -d "$dir" ]]; then
+      list=""
+      while IFS= read -r f; do
+        [[ -n "$f" ]] || continue
+        ALL_SCRIPTS+=("$f")
+        list+="${list:+$'\n'}$f"
+      done < <(find "$dir" -maxdepth 1 -type f -name '*.sh' | sort)
+      if [[ -n "$list" ]]; then
+        CATEGORIES+=("$cat")
+        CAT_SCRIPTS["$cat"]="$list"
+        seen_cat["$cat"]=1
+      fi
     fi
+  done
+
+  # Pick up any extra category directories automatically
+  while IFS= read -r dir; do
+    [[ -n "$dir" ]] || continue
+    cat="$(basename "$dir")"
+    [[ -n "${seen_cat[$cat]:-}" ]] && continue
+    list=""
+    while IFS= read -r f; do
+      [[ -n "$f" ]] || continue
+      ALL_SCRIPTS+=("$f")
+      list+="${list:+$'\n'}$f"
+    done < <(find "$dir" -maxdepth 1 -type f -name '*.sh' | sort)
+    if [[ -n "$list" ]]; then
+      CATEGORIES+=("$cat")
+      CAT_SCRIPTS["$cat"]="$list"
+    fi
+  done < <(find "$SCRIPTS_DIR" -mindepth 1 -maxdepth 1 -type d | sort)
+}
+
+cat_label() {
+  local cat="$1"
+  if [[ -n "${CAT_LABELS[$cat]:-}" ]]; then
+    printf '%s' "${CAT_LABELS[$cat]}"
+  else
+    printf '%s' "${cat^}"
+  fi
+}
+
+count_cat_scripts() {
+  local cat="$1"
+  local raw="${CAT_SCRIPTS[$cat]:-}"
+  if [[ -z "$raw" ]]; then
+    printf '0'
+  else
+    printf '%s\n' "$raw" | wc -l | tr -d '[:space:]'
+  fi
+}
+
+get_cat_scripts_array() {
+  local cat="$1"
+  local -n _out_arr="$2"
+  _out_arr=()
+  local raw="${CAT_SCRIPTS[$cat]:-}"
+  [[ -z "$raw" ]] && return 0
+  while IFS= read -r line; do
+    [[ -n "$line" ]] && _out_arr+=("$line")
+  done <<< "$raw"
+}
+
+find_script() {
+  local query="${1%.sh}"
+
+  if [[ -f "$SCRIPTS_DIR/$query.sh" ]]; then
+    printf '%s\n' "$SCRIPTS_DIR/$query.sh"
+    return 0
+  fi
+
+  local -a matches=()
+  local f
+  for f in "${ALL_SCRIPTS[@]}"; do
+    if [[ "$(basename "$f" .sh)" == "$query" ]]; then
+      matches+=("$f")
+    fi
+  done
+
+  if [[ ${#matches[@]} -eq 1 ]]; then
+    printf '%s\n' "${matches[0]}"
+    return 0
+  elif [[ ${#matches[@]} -gt 1 ]]; then
+    echo "Ambiguous script name '$query'. Specify category, e.g. '${matches[0]#"$SCRIPTS_DIR/"}'" >&2
+    return 1
+  fi
+  return 1
+}
+
+# ---------------------------------------------------------------------------
+# System Metrics & Environment Inspection (lightweight, read-only)
+# ---------------------------------------------------------------------------
+detect_os() {
+  if [[ -r /etc/os-release ]]; then
+    local name=""
+    # shellcheck disable=SC1091
+    name="$(. /etc/os-release && printf '%s' "${PRETTY_NAME:-${NAME:-Linux}}")"
+    [[ -n "$name" ]] && { printf '%s' "$name"; return 0; }
+  fi
+  uname -s 2>/dev/null || printf 'Linux'
+}
+
+detect_host() {
+  if command -v hostname >/dev/null 2>&1; then
+    hostname 2>/dev/null || uname -n
+  else
+    uname -n 2>/dev/null || printf 'localhost'
+  fi
+}
+
+detect_pm() {
+  local pm
+  for pm in pacman apt-get apt dnf zypper apk; do
+    if command -v "$pm" >/dev/null 2>&1; then
+      [[ "$pm" == "apt-get" ]] && printf 'apt' || printf '%s' "$pm"
+      return 0
+    fi
+  done
+  printf 'none'
+}
+
+detect_init() {
+  if [[ -d /run/systemd/system ]] && command -v systemctl >/dev/null 2>&1; then
+    printf 'systemd'
+  elif command -v rc-status >/dev/null 2>&1 && [[ -d /run/openrc ]]; then
+    printf 'openrc'
+  elif [[ -f /.dockerenv || -f /run/.containerenv ]]; then
+    printf 'container'
+  else
+    printf 'unknown'
+  fi
+}
+
+detect_uptime() {
+  if command -v uptime >/dev/null 2>&1; then
+    local up=""
+    up="$(uptime -p 2>/dev/null || true)"
+    if [[ -n "$up" ]]; then
+      printf '%s' "${up#up }"
+      return 0
+    fi
+  fi
+  if [[ -r /proc/uptime ]]; then
+    awk '{
+      s = int($1)
+      d = int(s / 86400); s %= 86400
+      h = int(s / 3600);  s %= 3600
+      m = int(s / 60)
+      if (d > 0) printf "%dd %dh %dm", d, h, m
+      else if (h > 0) printf "%dh %dm", h, m
+      else printf "%dm", m
+    }' /proc/uptime
+    return 0
+  fi
+  printf 'unknown'
+}
+
+detect_cpu_pct() {
+  if [[ -r /proc/stat ]]; then
+    local s1 s2
+    read -r _ u1 n1 sy1 i1 io1 irq1 si1 st1 _ < /proc/stat || { printf '0'; return 0; }
+    s1="$u1 $n1 $sy1 $i1 $io1 $irq1 $si1 $st1"
+    sleep 0.12
+    read -r _ u2 n2 sy2 i2 io2 irq2 si2 st2 _ < /proc/stat || { printf '0'; return 0; }
+    s2="$u2 $n2 $sy2 $i2 $io2 $irq2 $si2 $st2"
+    awk -v a="$s1" -v b="$s2" 'BEGIN {
+      split(a, x); split(b, y)
+      t1 = x[1]+x[2]+x[3]+x[4]+x[5]+x[6]+x[7]+x[8]
+      t2 = y[1]+y[2]+y[3]+y[4]+y[5]+y[6]+y[7]+y[8]
+      dt = t2 - t1
+      di = (y[4]+y[5]) - (x[4]+x[5])
+      if (dt <= 0) print 0
+      else {
+        pct = int((dt - di) * 100 / dt + 0.5)
+        if (pct < 0) pct = 0
+        if (pct > 100) pct = 100
+        print pct
+      }
+    }'
+    return 0
+  fi
+  printf '0'
+}
+
+detect_mem_info() {
+  # Prints: pct used_gb total_gb
+  if [[ -r /proc/meminfo ]]; then
+    awk '
+      /^MemTotal:/     { total = $2 }
+      /^MemAvailable:/ { avail = $2 }
+      /^MemFree:/      { mfree = $2 }
+      END {
+        if (total <= 0) { print "0 0.0 0.0"; exit }
+        if (avail == 0) avail = mfree
+        used = total - avail
+        pct = int(used * 100 / total + 0.5)
+        if (pct < 0) pct = 0
+        if (pct > 100) pct = 100
+        printf "%d %.1f %.1f", pct, used/1048576, total/1048576
+      }
+    ' /proc/meminfo
+    return 0
+  fi
+  printf '0 0.0 0.0'
+}
+
+detect_disk_info() {
+  # Prints: pct used total (on /)
+  if command -v df >/dev/null 2>&1; then
+    df -Ph / 2>/dev/null | awk 'NR==2 {
+      pct = $5; gsub(/%/, "", pct)
+      if (pct !~ /^[0-9]+$/) pct = 0
+      printf "%d %s %s", pct, $3, $2
+    }'
+    return 0
+  fi
+  printf '0 ? ?'
+}
+
+detect_net_status() {
+  # Fast local check: does a default route or active non-loopback carrier exist?
+  if command -v ip >/dev/null 2>&1; then
+    if ip route show default 2>/dev/null | grep -q '^default'; then
+      local gw iface
+      gw="$(ip route show default 2>/dev/null | awk '/^default/ {print $3; exit}')"
+      iface="$(ip route show default 2>/dev/null | awk '/^default/ {print $5; exit}')"
+      printf 'UP (%s via %s)' "${iface:-net}" "${gw:-gw}"
+      return 0
+    fi
+  fi
+  local dev
+  for dev in /sys/class/net/*; do
+    [[ -d "$dev" ]] || continue
+    local name
+    name="$(basename "$dev")"
+    [[ "$name" == "lo" ]] && continue
+    if [[ -r "$dev/operstate" && "$(<"$dev/operstate")" == "up" ]]; then
+      printf 'UP (%s)' "$name"
+      return 0
+    fi
+  done
+  printf 'DOWN (no route)'
+}
+
+# Cached dashboard stats
+M_HOST="" M_OS="" M_KERNEL="" M_USER="" M_UPTIME="" M_INIT="" M_PM=""
+M_CPU=0 M_MEM_PCT=0 M_MEM_USED="0.0" M_MEM_TOTAL="0.0"
+M_DISK_PCT=0 M_DISK_USED="?" M_DISK_TOTAL="?"
+M_NET="UNKNOWN" M_LOAD="0.00" M_UPDATED=""
+
+refresh_metrics() {
+  M_HOST="$(detect_host)"
+  M_OS="$(detect_os)"
+  M_KERNEL="$(uname -r 2>/dev/null || printf 'unknown')"
+  M_USER="${USER:-$(id -un 2>/dev/null || printf 'user')}"
+  M_UPTIME="$(detect_uptime)"
+  M_INIT="$(detect_init)"
+  M_PM="$(detect_pm)"
+  M_CPU="$(detect_cpu_pct)"
+  read -r M_MEM_PCT M_MEM_USED M_MEM_TOTAL <<< "$(detect_mem_info)"
+  read -r M_DISK_PCT M_DISK_USED M_DISK_TOTAL <<< "$(detect_disk_info)"
+  M_NET="$(detect_net_status)"
+  if [[ -r /proc/loadavg ]]; then
+    M_LOAD="$(awk '{print $1, $2, $3}' /proc/loadavg)"
+  fi
+  M_UPDATED="$(date +%H:%M:%S 2>/dev/null || printf '--:--:--')"
+}
+
+# Dependency check helper
+declare -a DEP_LIST=(bash awk sed grep find tar gzip curl wget ip ss dig nslookup ping nc lscpu lsblk lsusb lspci smartctl ssh-keygen systemctl journalctl git docker python3 node)
+
+print_deps_plain() {
+  printf 'LinuxScripts v%s - Environment & Dependencies\n\n' "$VERSION"
+  printf 'Host    : %s\n' "$(detect_host)"
+  printf 'OS      : %s\n' "$(detect_os)"
+  printf 'Kernel  : %s\n' "$(uname -r 2>/dev/null || printf 'unknown')"
+  printf 'Init    : %s\n' "$(detect_init)"
+  printf 'Pkg Mgr : %s\n' "$(detect_pm)"
+  printf 'Scripts : %d across %d categories\n\n' "${#ALL_SCRIPTS[@]}" "${#CATEGORIES[@]}"
+  local tool status
+  for tool in "${DEP_LIST[@]}"; do
+    if command -v "$tool" >/dev/null 2>&1; then
+      status="OK"
+    else
+      status="MISSING"
+    fi
+    printf '  %-14s %s\n' "$tool" "$status"
+  done
+}
+
+# ---------------------------------------------------------------------------
+# CLI Mode Handlers
+# ---------------------------------------------------------------------------
+list_all_scripts() {
+  echo "=== Available LinuxScripts Utilities (${#ALL_SCRIPTS[@]} total) ==="
+  echo ""
+  local cat f name desc
+  for cat in "${CATEGORIES[@]}"; do
+    printf '[%s] (%s)\n' "$cat" "$(count_cat_scripts "$cat")"
+    local -a items=()
+    get_cat_scripts_array "$cat" items
+    for f in "${items[@]}"; do
+      name="$(basename "$f" .sh)"
+      desc="$(extract_description "$f")"
+      printf '  - %-34s %s\n' "$cat/$name" "$desc"
+    done
     echo ""
   done
 }
 
-find_script() {
-  local query="$1"
-  # Strip .sh if user passed it
-  query="${query%.sh}"
-
-  # 1. Exact match category/script
-  if [[ -f "$SCRIPTS_DIR/$query.sh" ]]; then
-    echo "$SCRIPTS_DIR/$query.sh"
-    return 0
+search_cli() {
+  local query="${1,,}"
+  local found=0 f rel desc
+  for f in "${ALL_SCRIPTS[@]}"; do
+    rel="${f#"$SCRIPTS_DIR"/}"
+    rel="${rel%.sh}"
+    desc="$(extract_description "$f")"
+    if [[ "${rel,,}" == *"$query"* || "${desc,,}" == *"$query"* ]]; then
+      printf '  %-36s %s\n' "$rel" "$desc"
+      found=$((found + 1))
+    fi
+  done
+  if [[ "$found" -eq 0 ]]; then
+    echo "No utilities matched '$1'."
+    exit 1
   fi
-
-  # 2. Search by script basename across categories
-  local matches=()
-  while IFS= read -r f; do
-    [[ -n "$f" ]] && matches+=("$f")
-  done < <(find "$SCRIPTS_DIR" -maxdepth 2 -type f -name "$query.sh" 2>/dev/null || true)
-
-  if [[ ${#matches[@]} -eq 1 ]]; then
-    echo "${matches[0]}"
-    return 0
-  elif [[ ${#matches[@]} -gt 1 ]]; then
-    echo "Ambiguous script name '$query'. Please specify category: e.g. '${matches[0]#"$SCRIPTS_DIR/"}'" >&2
-    return 1
-  fi
-
-  return 1
 }
 
 run_script_cli() {
@@ -93,18 +526,767 @@ run_script_cli() {
     echo "Run 'linux-toolbox list' to view available scripts." >&2
     exit 1
   fi
-
   exec "$script_path" "$@"
 }
 
-# CLI argument handling
+# ---------------------------------------------------------------------------
+# TUI Rendering Primitives
+# ---------------------------------------------------------------------------
+update_term_size() {
+  local rows="" cols=""
+  if command -v stty >/dev/null 2>&1; then
+    read -r rows cols < <(stty size 2>/dev/null || true) || true
+  fi
+  if [[ ! "${rows:-}" =~ ^[0-9]+$ ]] && command -v tput >/dev/null 2>&1; then
+    rows="$(tput lines 2>/dev/null || true)"
+    cols="$(tput cols 2>/dev/null || true)"
+  fi
+  TERM_ROWS="${rows:-24}"
+  TERM_COLS="${cols:-80}"
+  if [[ ! "$TERM_ROWS" =~ ^[0-9]+$ || "$TERM_ROWS" -lt 12 ]]; then TERM_ROWS=24; fi
+  if [[ ! "$TERM_COLS" =~ ^[0-9]+$ || "$TERM_COLS" -lt 40 ]]; then TERM_COLS=80; fi
+}
+
+repeat_char() {
+  local ch="$1"
+  local count="$2"
+  local i out=""
+  if (( count <= 0 )); then return 0; fi
+  for ((i = 0; i < count; i++)); do
+    out+="$ch"
+  done
+  printf '%s' "$out"
+}
+
+trunc() {
+  local str="$1"
+  local max="$2"
+  if (( max <= 0 )); then return 0; fi
+  if (( ${#str} > max )); then
+    if (( max > 3 )); then
+      printf '%s...' "${str:0:max-3}"
+    else
+      printf '%s' "${str:0:max}"
+    fi
+  else
+    printf '%s' "$str"
+  fi
+}
+
+move_to() {
+  printf '\033[%d;%dH' "$1" "$2"
+}
+
+box_top() {
+  local r="$1" c="$2" w="$3" title="${4:-}"
+  move_to "$r" "$c"
+  if [[ -n "$title" ]]; then
+    local t=" $title "
+    local rem=$((w - 3 - ${#t}))
+    if (( rem < 0 )); then rem=0; fi
+    printf '%s%s%s%s%s%s%s%s%s' \
+      "$C_CYAN" "$B_TL$B_H" "$C_BOLD$C_WHITE" "$t" "$C_RESET$C_CYAN" \
+      "$(repeat_char "$B_H" "$rem")" "$B_TR" "$C_RESET" ""
+  else
+    printf '%s%s%s%s%s' "$C_CYAN" "$B_TL" "$(repeat_char "$B_H" $((w - 2)))" "$B_TR" "$C_RESET"
+  fi
+}
+
+box_mid() {
+  local r="$1" c="$2" w="$3"
+  move_to "$r" "$c"
+  printf '%s%s%s%s%s' "$C_CYAN" "$B_ML" "$(repeat_char "$B_H" $((w - 2)))" "$B_MR" "$C_RESET"
+}
+
+box_bot() {
+  local r="$1" c="$2" w="$3"
+  move_to "$r" "$c"
+  printf '%s%s%s%s%s' "$C_CYAN" "$B_BL" "$(repeat_char "$B_H" $((w - 2)))" "$B_BR" "$C_RESET"
+}
+
+box_row() {
+  local r="$1" c="$2" w="$3" text="$4" style="${5:-}"
+  local inner=$((w - 4))
+  local clipped
+  clipped="$(trunc "$text" "$inner")"
+  local pad=$((inner - ${#clipped}))
+  if (( pad < 0 )); then pad=0; fi
+  move_to "$r" "$c"
+  printf '%s%s%s %s%s%s%s %s%s%s' \
+    "$C_CYAN" "$B_V" "$C_RESET" \
+    "$style" "$clipped" "$(repeat_char ' ' "$pad")" "$C_RESET" \
+    "$C_CYAN" "$B_V" "$C_RESET"
+}
+
+make_bar() {
+  local pct="$1"
+  local width="$2"
+  if [[ ! "$pct" =~ ^[0-9]+$ ]]; then pct=0; fi
+  if (( pct < 0 )); then pct=0; fi
+  if (( pct > 100 )); then pct=100; fi
+  local filled=$((pct * width / 100))
+  local empty=$((width - filled))
+  local color="$C_GREEN"
+  if (( pct >= 85 )); then
+    color="$C_RED"
+  elif (( pct >= 60 )); then
+    color="$C_YELLOW"
+  fi
+  printf '%s%s%s%s%s%s' \
+    "$color" "$(repeat_char "$G_BAR_FULL" "$filled")" \
+    "$C_DIM" "$(repeat_char "$G_BAR_EMPTY" "$empty")" \
+    "$C_RESET" ""
+}
+
+draw_header() {
+  local w="$1"
+  local inner=$((w - 4))
+  local left="LINUXSCRIPTS v$VERSION  |  $M_HOST ($M_OS)"
+  local right="updated $M_UPDATED"
+  local gap=$((inner - ${#left} - ${#right}))
+  if (( gap < 2 )); then
+    left="$(trunc "$left" $((inner - ${#right} - 2)))"
+    gap=$((inner - ${#left} - ${#right}))
+    if (( gap < 0 )); then gap=0; fi
+  fi
+  box_top 1 1 "$w"
+  move_to 2 1
+  printf '%s%s%s %s%s%s%s%s%s%s %s%s%s' \
+    "$C_CYAN" "$B_V" "$C_RESET" \
+    "$C_BOLD$C_CYAN" "$left" "$C_RESET" \
+    "$(repeat_char ' ' "$gap")" \
+    "$C_DIM" "$right" "$C_RESET" \
+    "$C_CYAN" "$B_V" "$C_RESET"
+  box_bot 3 1 "$w"
+}
+
+draw_footer() {
+  local r="$1" w="$2" hints="$3"
+  local clipped
+  clipped="$(trunc " $hints" $((w - 1)))"
+  local pad=$((w - ${#clipped}))
+  if (( pad < 0 )); then pad=0; fi
+  move_to "$r" 1
+  printf '%s%s%s%s%s' "$C_BG_HDR$C_WHITE" "$clipped" "$(repeat_char ' ' "$pad")" "$C_RESET" ""
+}
+
+# ---------------------------------------------------------------------------
+# Terminal Lifecycle & Safe Cleanup
+# ---------------------------------------------------------------------------
+tui_enter() {
+  if [[ "$TUI_ACTIVE" -eq 1 ]]; then
+    return 0
+  fi
+  ORIG_STTY="$(stty -g 2>/dev/null || true)"
+  TUI_ACTIVE=1
+  trap 'tui_cleanup' EXIT
+  trap 'tui_cleanup; exit 130' INT
+  trap 'tui_cleanup; exit 143' TERM
+  trap 'RESIZED=1' WINCH
+  printf '\033[?1049h\033[?25l\033[2J\033[H'
+  stty -echo -icanon min 1 time 0 2>/dev/null || true
+  update_term_size
+}
+
+tui_suspend_for_exec() {
+  if [[ "$TUI_ACTIVE" -eq 1 ]]; then
+    [[ -n "$ORIG_STTY" ]] && stty "$ORIG_STTY" 2>/dev/null || stty sane 2>/dev/null || true
+    printf '\033[?25h\033[?1049l'
+  fi
+}
+
+tui_resume_after_exec() {
+  if [[ "$TUI_ACTIVE" -eq 1 ]]; then
+    printf '\033[?1049h\033[?25l\033[2J\033[H'
+    stty -echo -icanon min 1 time 0 2>/dev/null || true
+    update_term_size
+  fi
+}
+
+tui_cleanup() {
+  if [[ "$TUI_ACTIVE" -eq 1 ]]; then
+    TUI_ACTIVE=0
+    if [[ -n "$ORIG_STTY" ]]; then
+      stty "$ORIG_STTY" 2>/dev/null || true
+    else
+      stty sane 2>/dev/null || true
+    fi
+    printf '\033[?25h\033[0m\033[?1049l'
+  fi
+}
+
+KEY=""
+read_key() {
+  local key="" rest=""
+  KEY=""
+  if ! IFS= read -rsn1 -t 0.35 key; then
+    if [[ "$RESIZED" -eq 1 ]]; then
+      RESIZED=0
+      KEY="RESIZE"
+    else
+      KEY="IDLE"
+    fi
+    return 0
+  fi
+  if [[ "$RESIZED" -eq 1 ]]; then
+    RESIZED=0
+  fi
+  if [[ "$key" == $'\033' ]]; then
+    if IFS= read -rsn2 -t 0.05 rest; then
+      case "$rest" in
+        '[A'|'OA') KEY="UP" ;;
+        '[B'|'OB') KEY="DOWN" ;;
+        '[C'|'OC') KEY="RIGHT" ;;
+        '[D'|'OD') KEY="LEFT" ;;
+        '[5') IFS= read -rsn1 -t 0.05 _ || true; KEY="PGUP" ;;
+        '[6') IFS= read -rsn1 -t 0.05 _ || true; KEY="PGDN" ;;
+        *) KEY="OTHER" ;;
+      esac
+    else
+      KEY="ESC"
+    fi
+  elif [[ "$key" == "" || "$key" == $'\n' || "$key" == $'\r' ]]; then
+    KEY="ENTER"
+  elif [[ "$key" == $'\x7f' || "$key" == $'\b' ]]; then
+    KEY="BACKSPACE"
+  else
+    KEY="$key"
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# TUI Screens
+# ---------------------------------------------------------------------------
+render_dashboard() {
+  local sel="$1"
+  local w="$TERM_COLS"
+  local h="$TERM_ROWS"
+  printf '\033[2J\033[H'
+  draw_header "$w"
+
+  # Two-column layout on wide terminals, stacked on narrow ones
+  if (( w >= 88 && h >= 20 )); then
+    local left_w=$((w / 2 - 1))
+    local right_w=$((w - left_w - 2))
+    local right_c=$((left_w + 2))
+    local body_h=$((h - 6))
+
+    # Left: System Status Panel
+    box_top 4 1 "$left_w" "System Status"
+    local bar_w=$((left_w - 26))
+    if (( bar_w < 8 )); then bar_w=8; fi
+    if (( bar_w > 24 )); then bar_w=24; fi
+
+    box_row 5  1 "$left_w" "User    : $M_USER" "$C_WHITE"
+    box_row 6  1 "$left_w" "Kernel  : $M_KERNEL" "$C_WHITE"
+    box_row 7  1 "$left_w" "Uptime  : $M_UPTIME" "$C_WHITE"
+    box_row 8  1 "$left_w" "Load    : $M_LOAD" "$C_WHITE"
+    box_row 9  1 "$left_w" "Init/PM : $M_INIT / $M_PM" "$C_WHITE"
+    box_mid 10 1 "$left_w"
+
+    move_to 11 1
+    printf '%s%s%s CPU  [%s] %3d%%' "$C_CYAN" "$B_V" "$C_RESET" "$(make_bar "$M_CPU" "$bar_w")" "$M_CPU"
+    move_to 11 "$left_w"; printf '%s%s%s' "$C_CYAN" "$B_V" "$C_RESET"
+
+    move_to 12 1
+    printf '%s%s%s RAM  [%s] %3d%%' "$C_CYAN" "$B_V" "$C_RESET" "$(make_bar "$M_MEM_PCT" "$bar_w")" "$M_MEM_PCT"
+    move_to 12 "$left_w"; printf '%s%s%s' "$C_CYAN" "$B_V" "$C_RESET"
+    box_row 13 1 "$left_w" "      ${M_MEM_USED} GiB / ${M_MEM_TOTAL} GiB" "$C_DIM"
+
+    move_to 14 1
+    printf '%s%s%s DISK [%s] %3d%%' "$C_CYAN" "$B_V" "$C_RESET" "$(make_bar "$M_DISK_PCT" "$bar_w")" "$M_DISK_PCT"
+    move_to 14 "$left_w"; printf '%s%s%s' "$C_CYAN" "$B_V" "$C_RESET"
+    box_row 15 1 "$left_w" "      / : ${M_DISK_USED} used of ${M_DISK_TOTAL}" "$C_DIM"
+
+    box_mid 16 1 "$left_w"
+    local net_color="$C_GREEN"
+    if [[ "$M_NET" == DOWN* ]]; then net_color="$C_RED"; fi
+    box_row 17 1 "$left_w" "Net     : $G_DOT $M_NET" "$net_color"
+    box_row 18 1 "$left_w" "Tools   : ${#ALL_SCRIPTS[@]} utilities in ${#CATEGORIES[@]} groups" "$C_CYAN"
+    local fill_r
+    for ((fill_r = 19; fill_r < 4 + body_h; fill_r++)); do
+      box_row "$fill_r" 1 "$left_w" ""
+    done
+    box_bot $((4 + body_h)) 1 "$left_w"
+
+    # Right: Categories Panel
+    box_top 4 "$right_c" "$right_w" "Categories (1-${#CATEGORIES[@]})"
+    local r=5 i label cnt line style prefix key_hint
+    for i in "${!CATEGORIES[@]}"; do
+      (( r >= 4 + body_h )) && break
+      label="$(cat_label "${CATEGORIES[$i]}")"
+      cnt="$(count_cat_scripts "${CATEGORIES[$i]}")"
+      key_hint="$((i + 1))"
+      if (( i == 9 )); then key_hint="0"; fi
+      if (( i > 9 )); then key_hint="-"; fi
+      if (( i == sel )); then
+        prefix="$G_ARROW"
+        style="$C_BG_SEL"
+      else
+        prefix=" "
+        style="$C_WHITE"
+      fi
+      line="$(printf '%s [%s] %-18s %3s tools' "$prefix" "$key_hint" "$label" "$cnt")"
+      box_row "$r" "$right_c" "$right_w" "$line" "$style"
+      r=$((r + 1))
+    done
+    while (( r < 4 + body_h )); do
+      box_row "$r" "$right_c" "$right_w" ""
+      r=$((r + 1))
+    done
+    box_bot $((4 + body_h)) "$right_c" "$right_w"
+  else
+    # Compact single-column layout
+    local body_h=$((h - 10))
+    if (( body_h < 5 )); then body_h=5; fi
+    box_top 4 1 "$w" "System Overview"
+    box_row 5 1 "$w" "User: $M_USER | Kernel: $M_KERNEL | Up: $M_UPTIME" "$C_WHITE"
+    local sbar_w=10
+    move_to 6 1
+    printf '%s%s%s CPU %3d%% [%s]  RAM %3d%%  DISK %3d%%' \
+      "$C_CYAN" "$B_V" "$C_RESET" "$M_CPU" "$(make_bar "$M_CPU" "$sbar_w")" "$M_MEM_PCT" "$M_DISK_PCT"
+    move_to 6 "$w"; printf '%s%s%s' "$C_CYAN" "$B_V" "$C_RESET"
+    local ncolor="$C_GREEN"
+    if [[ "$M_NET" == DOWN* ]]; then ncolor="$C_RED"; fi
+    box_row 7 1 "$w" "Net: $M_NET | Init/PM: $M_INIT/$M_PM | ${#ALL_SCRIPTS[@]} tools" "$ncolor"
+    box_bot 8 1 "$w"
+
+    box_top 9 1 "$w" "Categories"
+    local r=10 i label cnt line style prefix key_hint
+    for i in "${!CATEGORIES[@]}"; do
+      (( r >= h - 1 )) && break
+      label="$(cat_label "${CATEGORIES[$i]}")"
+      cnt="$(count_cat_scripts "${CATEGORIES[$i]}")"
+      key_hint="$((i + 1))"
+      if (( i == 9 )); then key_hint="0"; fi
+      if (( i > 9 )); then key_hint="-"; fi
+      if (( i == sel )); then
+        prefix="$G_ARROW"
+        style="$C_BG_SEL"
+      else
+        prefix=" "
+        style="$C_WHITE"
+      fi
+      line="$(printf '%s [%s] %-18s %3s tools' "$prefix" "$key_hint" "$label" "$cnt")"
+      box_row "$r" 1 "$w" "$line" "$style"
+      r=$((r + 1))
+    done
+    while (( r < h - 1 )); do
+      box_row "$r" 1 "$w" ""
+      r=$((r + 1))
+    done
+    box_bot $((h - 1)) 1 "$w"
+  fi
+
+  draw_footer "$h" "$w" "Arrows/j/k: Move  Enter: Open  /: Search  1-9: Jump  r: Refresh  s: Deps  h: Help  q: Quit"
+}
+
+run_script_tui() {
+  local script="$1"
+  local rel="${script#"$SCRIPTS_DIR"/}"
+  rel="${rel%.sh}"
+  local w="$TERM_COLS"
+  local h="$TERM_ROWS"
+  local desc
+  desc="$(extract_description "$script")"
+
+  # Prompt for optional arguments cleanly in TUI
+  tui_suspend_for_exec
+  echo "================================================================"
+  echo " Utility : $rel"
+  echo " Summary : $desc"
+  echo "================================================================"
+  echo ""
+  local extra_args=""
+  read -r -p "Arguments (press Enter for none, 'q' to cancel): " extra_args || extra_args="q"
+  if [[ "$extra_args" == "q" || "$extra_args" == "Q" ]]; then
+    tui_resume_after_exec
+    return 0
+  fi
+
+  echo ""
+  echo "--- Output ---"
+  local -a arg_arr=()
+  if [[ -n "$extra_args" ]]; then
+    read -ra arg_arr <<< "$extra_args"
+  fi
+
+  local rc=0
+  if [[ "${#arg_arr[@]}" -gt 0 ]]; then
+    "$script" "${arg_arr[@]}" || rc=$?
+  else
+    "$script" || rc=$?
+  fi
+
+  echo ""
+  echo "================================================================"
+  if [[ "$rc" -eq 0 ]]; then
+    printf '%s[%s] Finished successfully (exit code 0)%s\n' "$C_GREEN" "$G_CHECK" "$C_RESET"
+  else
+    printf '%s[%s] Exited with error status (exit code %d)%s\n' "$C_RED" "$G_CROSS" "$rc" "$C_RESET"
+  fi
+  echo "================================================================"
+  read -r -p "Press Enter to return to menu..." _ || true
+  tui_resume_after_exec
+  refresh_metrics
+}
+
+screen_category() {
+  local cat="$1"
+  local -a items=()
+  get_cat_scripts_array "$cat" items
+  local count="${#items[@]}"
+  (( count == 0 )) && return 0
+
+  local sel=0 scroll=0
+  while true; do
+    update_term_size
+    local w="$TERM_COLS" h="$TERM_ROWS"
+    local list_h=$((h - 10))
+    if (( list_h < 3 )); then list_h=3; fi
+    if (( sel < scroll )); then scroll="$sel"; fi
+    if (( sel >= scroll + list_h )); then scroll=$((sel - list_h + 1)); fi
+
+    printf '\033[2J\033[H'
+    draw_header "$w"
+    box_top 4 1 "$w" "Category: $(cat_label "$cat") ($count utilities)"
+
+    local r=5 i name style prefix line
+    for ((i = scroll; i < count && r < 5 + list_h; i++)); do
+      name="$(basename "${items[$i]}" .sh)"
+      if (( i == sel )); then
+        prefix="$G_ARROW"
+        style="$C_BG_SEL"
+      else
+        prefix=" "
+        style="$C_WHITE"
+      fi
+      line="$(printf '%s %2d) %s' "$prefix" $((i + 1)) "$name")"
+      box_row "$r" 1 "$w" "$line" "$style"
+      r=$((r + 1))
+    done
+    while (( r < 5 + list_h )); do
+      box_row "$r" 1 "$w" ""
+      r=$((r + 1))
+    done
+
+    local desc_top=$((5 + list_h))
+    box_mid "$desc_top" 1 "$w"
+    local cur_script="${items[$sel]}"
+    local cur_desc
+    cur_desc="$(extract_description "$cur_script")"
+    box_row $((desc_top + 1)) 1 "$w" "Script : $cat/$(basename "$cur_script" .sh)" "$C_CYAN$C_BOLD"
+    box_row $((desc_top + 2)) 1 "$w" "About  : $cur_desc" "$C_WHITE"
+    box_bot $((desc_top + 3)) 1 "$w"
+    draw_footer "$h" "$w" "Arrows/j/k: Move  Enter: Run  /: Search  h: Help  Esc/b: Back  q: Quit"
+
+    read_key
+    case "$KEY" in
+      UP|k)    (( sel > 0 )) && sel=$((sel - 1)) || sel=$((count - 1)) ;;
+      DOWN|j)  (( sel < count - 1 )) && sel=$((sel + 1)) || sel=0 ;;
+      ENTER|RIGHT|l) run_script_tui "${items[$sel]}" ;;
+      ESC|LEFT|b|BACKSPACE) return 0 ;;
+      /)       screen_search ;;
+      h|'?')   screen_help ;;
+      s)       screen_settings ;;
+      q)       exit 0 ;;
+      RESIZE)  ;;
+      *) ;;
+    esac
+  done
+}
+
+ensure_descriptions_cached() {
+  local f
+  for f in "${ALL_SCRIPTS[@]}"; do
+    if [[ -z "${SCRIPT_DESC[$f]:-}" ]]; then
+      SCRIPT_DESC["$f"]="$(extract_description "$f")"
+    fi
+  done
+}
+
+screen_search() {
+  ensure_descriptions_cached
+  local query="" sel=0 dirty=1
+  local -a matches=()
+
+  while true; do
+    if [[ "$dirty" -eq 1 ]]; then
+      matches=()
+      local f rel desc
+      for f in "${ALL_SCRIPTS[@]}"; do
+        rel="${f#"$SCRIPTS_DIR"/}"
+        rel="${rel%.sh}"
+        desc="${SCRIPT_DESC[$f]:-}"
+        if [[ -z "$query" || "${rel,,}" == *"${query,,}"* || "${desc,,}" == *"${query,,}"* ]]; then
+          matches+=("$f")
+        fi
+      done
+
+      local count="${#matches[@]}"
+      if (( sel >= count )); then sel=$((count > 0 ? count - 1 : 0)); fi
+
+      update_term_size
+      local w="$TERM_COLS" h="$TERM_ROWS"
+      local list_h=$((h - 9))
+      if (( list_h < 3 )); then list_h=3; fi
+
+      printf '\033[2J\033[H'
+      draw_header "$w"
+      box_top 4 1 "$w" "Search Utilities ($count matches)"
+      box_row 5 1 "$w" "Query: ${query}_" "$C_YELLOW$C_BOLD"
+      box_mid 6 1 "$w"
+
+      local r=7 start=0 i style prefix line
+      if (( sel >= list_h )); then start=$((sel - list_h + 1)); fi
+      if (( count == 0 )); then
+        box_row 7 1 "$w" "No utilities match '$query'." "$C_DIM"
+        r=8
+      else
+        for ((i = start; i < count && r < 7 + list_h; i++)); do
+          rel="${matches[$i]#"$SCRIPTS_DIR"/}"
+          rel="${rel%.sh}"
+          desc="${SCRIPT_DESC[${matches[$i]}]:-}"
+          if (( i == sel )); then
+            prefix="$G_ARROW"
+            style="$C_BG_SEL"
+          else
+            prefix=" "
+            style="$C_WHITE"
+          fi
+          line="$(printf '%s %-30s %s' "$prefix" "$rel" "$desc")"
+          box_row "$r" 1 "$w" "$line" "$style"
+          r=$((r + 1))
+        done
+      fi
+      while (( r < h - 1 )); do
+        box_row "$r" 1 "$w" ""
+        r=$((r + 1))
+      done
+      box_bot $((h - 1)) 1 "$w"
+      draw_footer "$h" "$w" "Type to filter  Up/Down: Select  Enter: Run  Backspace: Delete  Esc: Back"
+      dirty=0
+    fi
+
+    read_key
+    case "$KEY" in
+      IDLE)   ;;
+      RESIZE) dirty=1 ;;
+      ESC)    return 0 ;;
+      ENTER)
+        if (( ${#matches[@]} > 0 )); then
+          run_script_tui "${matches[$sel]}"
+          dirty=1
+        fi
+        ;;
+      UP)
+        if (( ${#matches[@]} > 0 )); then
+          (( sel > 0 )) && sel=$((sel - 1)) || sel=$((${#matches[@]} - 1))
+          dirty=1
+        fi
+        ;;
+      DOWN)
+        if (( ${#matches[@]} > 0 )); then
+          (( sel < ${#matches[@]} - 1 )) && sel=$((sel + 1)) || sel=0
+          dirty=1
+        fi
+        ;;
+      BACKSPACE)
+        if [[ -n "$query" ]]; then query="${query:0:${#query}-1}"; fi
+        sel=0
+        dirty=1
+        ;;
+      LEFT|RIGHT|PGUP|PGDN|OTHER) ;;
+      *)
+        if [[ "${#KEY}" -eq 1 && "$KEY" =~ [[:print:]] ]]; then
+          query+="$KEY"
+          sel=0
+          dirty=1
+        fi
+        ;;
+    esac
+  done
+}
+
+screen_help() {
+  while true; do
+    update_term_size
+    local w="$TERM_COLS" h="$TERM_ROWS"
+    printf '\033[2J\033[H'
+    draw_header "$w"
+    box_top 4 1 "$w" "Help & Keyboard Shortcuts"
+    box_row 5  1 "$w" "Navigation" "$C_CYAN$C_BOLD"
+    box_row 6  1 "$w" "  Up / Down  or  j / k      Move selection" "$C_WHITE"
+    box_row 7  1 "$w" "  Enter      or  Right / l  Open category or run utility" "$C_WHITE"
+    box_row 8  1 "$w" "  Esc        or  Left / b   Return to previous screen" "$C_WHITE"
+    box_row 9  1 "$w" "  1 - 9, 0                  Quick jump to category" "$C_WHITE"
+    box_row 10 1 "$w" "  /                         Search all utilities" "$C_WHITE"
+    box_row 11 1 "$w" "  r                         Refresh system dashboard metrics" "$C_WHITE"
+    box_row 12 1 "$w" "  s                         Settings & dependency inspector" "$C_WHITE"
+    box_row 13 1 "$w" "  q                         Quit Linux Toolbox" "$C_WHITE"
+    box_mid 14 1 "$w"
+    box_row 15 1 "$w" "CLI Examples" "$C_CYAN$C_BOLD"
+    box_row 16 1 "$w" "  linux-toolbox list" "$C_DIM"
+    box_row 17 1 "$w" "  linux-toolbox search ssh" "$C_DIM"
+    box_row 18 1 "$w" "  linux-toolbox system/system-info" "$C_DIM"
+    box_row 19 1 "$w" "  linux-toolbox deps" "$C_DIM"
+    local r=20
+    while (( r < h - 1 )); do
+      box_row "$r" 1 "$w" ""
+      r=$((r + 1))
+    done
+    box_bot $((h - 1)) 1 "$w"
+    draw_footer "$h" "$w" "Esc/b/Enter/h: Back  q: Quit"
+
+    read_key
+    case "$KEY" in
+      ESC|b|ENTER|LEFT|h|'?'|BACKSPACE) return 0 ;;
+      q) exit 0 ;;
+      *) ;;
+    esac
+  done
+}
+
+screen_settings() {
+  while true; do
+    update_term_size
+    local w="$TERM_COLS" h="$TERM_ROWS"
+    printf '\033[2J\033[H'
+    draw_header "$w"
+    box_top 4 1 "$w" "Settings & Dependency Status"
+    local u_state="ASCII" c_state="OFF"
+    [[ "$USE_UNICODE" -eq 1 ]] && u_state="Unicode"
+    [[ "$USE_COLOR" -eq 1 ]] && c_state="ON"
+    box_row 5 1 "$w" "Display Mode : [u] $u_state borders  |  [c] Color $c_state" "$C_YELLOW"
+    box_row 6 1 "$w" "Environment  : $M_OS | init=$M_INIT | pm=$M_PM" "$C_WHITE"
+    box_mid 7 1 "$w"
+    box_row 8 1 "$w" "Tool Availability:" "$C_CYAN$C_BOLD"
+
+    local r=9 col_text="" count_in_row=0 tool mark
+    for tool in "${DEP_LIST[@]}"; do
+      if command -v "$tool" >/dev/null 2>&1; then
+        mark="[+]"
+      else
+        mark="[-]"
+      fi
+      col_text+="$(printf '%s %-11s ' "$mark" "$tool")"
+      count_in_row=$((count_in_row + 1))
+      if (( count_in_row >= 4 )); then
+        if (( r < h - 1 )); then box_row "$r" 1 "$w" "  $col_text" "$C_WHITE"; fi
+        r=$((r + 1))
+        col_text=""
+        count_in_row=0
+      fi
+    done
+    if [[ -n "$col_text" && $r -lt $((h - 1)) ]]; then
+      box_row "$r" 1 "$w" "  $col_text" "$C_WHITE"
+      r=$((r + 1))
+    fi
+    while (( r < h - 1 )); do
+      box_row "$r" 1 "$w" ""
+      r=$((r + 1))
+    done
+    box_bot $((h - 1)) 1 "$w"
+    draw_footer "$h" "$w" "u: Toggle Unicode/ASCII  c: Toggle Color  Esc/b/s: Back  q: Quit"
+
+    read_key
+    case "$KEY" in
+      u) USE_UNICODE=$((1 - USE_UNICODE)); init_theme ;;
+      c) USE_COLOR=$((1 - USE_COLOR)); init_theme ;;
+      ESC|b|s|LEFT|BACKSPACE|ENTER) return 0 ;;
+      q) exit 0 ;;
+      *) ;;
+    esac
+  done
+}
+
+run_tui() {
+  init_theme
+  refresh_metrics
+  tui_enter
+
+  local sel=0 dirty=1
+  local count="${#CATEGORIES[@]}"
+  if (( count == 0 )); then
+    tui_cleanup
+    echo "Error: No scripts found in $SCRIPTS_DIR" >&2
+    exit 1
+  fi
+
+  while true; do
+    if [[ "$dirty" -eq 1 ]]; then
+      update_term_size
+      render_dashboard "$sel"
+      dirty=0
+    fi
+    read_key
+    case "$KEY" in
+      IDLE)    ;;
+      RESIZE)  dirty=1 ;;
+      UP|k)    (( sel > 0 )) && sel=$((sel - 1)) || sel=$((count - 1)); dirty=1 ;;
+      DOWN|j)  (( sel < count - 1 )) && sel=$((sel + 1)) || sel=0; dirty=1 ;;
+      ENTER|RIGHT|l)
+        screen_category "${CATEGORIES[$sel]}"
+        dirty=1
+        ;;
+      /)       screen_search; dirty=1 ;;
+      r)       refresh_metrics; dirty=1 ;;
+      h|'?')   screen_help; dirty=1 ;;
+      s)       screen_settings; dirty=1 ;;
+      q|ESC)   exit 0 ;;
+      [1-9])
+        local idx=$((KEY - 1))
+        if (( idx < count )); then
+          sel="$idx"
+          screen_category "${CATEGORIES[$sel]}"
+          dirty=1
+        fi
+        ;;
+      0)
+        if (( count >= 10 )); then
+          sel=9
+          screen_category "${CATEGORIES[$sel]}"
+          dirty=1
+        fi
+        ;;
+      *) ;;
+    esac
+  done
+}
+
+# ---------------------------------------------------------------------------
+# Entrypoint: Parse Global Flags & Dispatch CLI vs TUI
+# ---------------------------------------------------------------------------
+while (( "$#" )); do
+  case "$1" in
+    --ascii) USE_UNICODE=0; shift ;;
+    --no-color) USE_COLOR=0; shift ;;
+    -h|--help) show_help ;;
+    -v|--version) echo "linux-toolbox $VERSION"; exit 0 ;;
+    *) break ;;
+  esac
+done
+
+discover_scripts
+
 if [[ $# -gt 0 ]]; then
   case "$1" in
-    -h|--help)
-      show_help
-      ;;
     list)
       list_all_scripts
+      exit 0
+      ;;
+    search)
+      shift
+      if [[ $# -lt 1 ]]; then
+        echo "Error: Search query required." >&2
+        echo "Usage: linux-toolbox search <query>" >&2
+        exit 1
+      fi
+      search_cli "$1"
+      exit 0
+      ;;
+    deps)
+      print_deps_plain
       exit 0
       ;;
     run)
@@ -118,7 +1300,8 @@ if [[ $# -gt 0 ]]; then
       ;;
     -*)
       echo "Error: Unknown option: $1" >&2
-      show_help
+      echo "Run 'linux-toolbox --help' for usage." >&2
+      exit 1
       ;;
     *)
       run_script_cli "$@"
@@ -126,95 +1309,9 @@ if [[ $# -gt 0 ]]; then
   esac
 fi
 
-# Interactive Menu Mode
-main_menu() {
-  echo ""
-  echo "=============================="
-  echo "   Linux Toolbox Main Menu    "
-  echo "=============================="
-  echo " 1) System"
-  echo " 2) Storage"
-  echo " 3) Network"
-  echo " 4) Processes"
-  echo " 5) Packages"
-  echo " 6) Hardware"
-  echo " 7) SSH"
-  echo " 8) Developer"
-  echo " 9) Maintenance"
-  echo "10) Exit"
-  echo "------------------------------"
-  read -rp "Select a category [1-10]: " cat_choice
+if [[ ! -t 0 || ! -t 1 ]]; then
+  echo "Non-interactive terminal detected. Use 'linux-toolbox list' or run in a TTY." >&2
+  show_help
+fi
 
-  case "$cat_choice" in
-    10)
-      echo "Exiting Linux Toolbox. Goodbye!"
-      exit 0
-      ;;
-    [1-9])
-      sub_menu "${CATEGORY_MAP[$cat_choice]}"
-      ;;
-    *)
-      echo "Invalid selection. Please choose a number between 1 and 10."
-      main_menu
-      ;;
-  esac
-}
-
-sub_menu() {
-  local category="$1"
-  local dir="$SCRIPTS_DIR/$category"
-
-  if [[ ! -d "$dir" ]]; then
-    echo "Category directory not found: $dir"
-    main_menu
-    return
-  fi
-
-  mapfile -t scripts < <(find "$dir" -maxdepth 1 -type f -name "*.sh" | sort)
-  if [[ ${#scripts[@]} -eq 0 ]]; then
-    echo "No scripts found in $category."
-    main_menu
-    return
-  fi
-
-  echo ""
-  echo "------------------------------"
-  echo " Category: $category"
-  echo "------------------------------"
-  for i in "${!scripts[@]}"; do
-    printf "%2d) %s\n" $((i+1)) "$(basename "${scripts[$i]}")"
-  done
-  echo " 0) Back to main menu"
-  echo "------------------------------"
-  read -rp "Select a script [0-${#scripts[@]}]: " script_choice
-
-  if [[ "$script_choice" =~ ^[0-9]+$ ]]; then
-    if [[ "$script_choice" -eq 0 ]]; then
-      main_menu
-      return
-    elif (( script_choice >= 1 && script_choice <= ${#scripts[@]} )); then
-      local selected_script="${scripts[$((script_choice-1))]}"
-      echo ""
-      echo "Running $(basename "$selected_script")..."
-      read -rp "Enter arguments for the script (press Enter for none): " extra_args
-      echo ""
-
-      if [[ -n "$extra_args" ]]; then
-        read -ra arg_arr <<< "$extra_args"
-        "$selected_script" "${arg_arr[@]}" || echo "Script exited with non-zero status ($?)"
-      else
-        "$selected_script" || echo "Script exited with non-zero status ($?)"
-      fi
-
-      echo ""
-      read -rp "Press Enter to return to $category menu..." _
-      sub_menu "$category"
-      return
-    fi
-  fi
-
-  echo "Invalid choice. Please enter a valid number."
-  sub_menu "$category"
-}
-
-main_menu
+run_tui
